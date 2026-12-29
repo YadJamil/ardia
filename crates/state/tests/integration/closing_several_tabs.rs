@@ -2,6 +2,7 @@ use crate::common::{World, check_invariants, counted};
 use state::actions::{Action, Outcome};
 use state::ids::{TabId, WindowId};
 use state::settings::AfterClosingTab;
+use std::ops::Range;
 
 const TABS: usize = 5;
 
@@ -19,7 +20,24 @@ fn world(after: AfterClosingTab) -> (World, WindowId, Vec<TabId>) {
 }
 
 fn close(after: AfterClosingTab, shown: usize, closed: &[usize]) -> (usize, Outcome) {
+    close_with_folder(after, 0..0, shown, closed)
+}
+
+fn close_with_folder(
+    after: AfterClosingTab,
+    folder: Range<usize>,
+    shown: usize,
+    closed: &[usize],
+) -> (usize, Outcome) {
     let (mut w, win, tabs) = world(after);
+    if !folder.is_empty() {
+        w.act(Action::GroupTabs {
+            tabs: tabs[folder].to_vec(),
+            name: "G".into(),
+            pinned: false,
+        });
+        assert_eq!(w.order(&win), tabs);
+    }
     w.act(Action::ActivateTab {
         tab: tabs[shown].clone(),
     });
@@ -59,42 +77,44 @@ fn a_tab_between_the_closed_ones_is_a_fallback() {
 }
 
 #[test]
-fn a_folder_with_a_tab_left_still_keeps_the_pick() {
-    let (mut w, win, tabs) = world(AfterClosingTab::TabBelow);
-    w.act(Action::GroupTabs {
-        tabs: tabs[..2].to_vec(),
-        name: "G".into(),
-        pinned: false,
-    });
-    w.act(Action::ActivateTab {
-        tab: tabs[0].clone(),
-    });
-    w.close(&[&tabs[0], &tabs[2]]);
-    assert_eq!(w.active(&win), tabs[1]);
-    check_invariants(&w.state);
+fn a_folder_keeps_the_pick_beside_its_own_closed_tab() {
+    let (next, outcome) = close_with_folder(AfterClosingTab::TabBelow, 0..3, 0, &[0, 3]);
+    assert_eq!(next, 1);
+    assert_eq!(counted(&outcome.counts, "close_activated_tab_below"), 1);
+
+    let (next, outcome) = close_with_folder(AfterClosingTab::TabAbove, 2..5, 4, &[1, 4]);
+    assert_eq!(next, 3);
+    assert_eq!(counted(&outcome.counts, "close_activated_tab_above"), 1);
 }
 
 #[test]
 fn every_selection_picks_past_its_outermost_closed_tab() {
-    for shown in 0..TABS {
-        for mask in 1..(1usize << TABS) - 1 {
-            if mask & (1 << shown) == 0 {
-                continue;
-            }
-            let (closed, left): (Vec<usize>, Vec<usize>) =
-                (0..TABS).partition(|n| mask & (1 << n) != 0);
-            let (top, bottom) = (closed[0], closed[closed.len() - 1]);
-            let below = left.iter().find(|n| **n > bottom).or(left.last());
-            let above = left.iter().rfind(|n| **n < top).or(left.first());
-            for (after, expected) in [
-                (AfterClosingTab::TabBelow, below),
-                (AfterClosingTab::TabAbove, above),
-            ] {
-                assert_eq!(
-                    Some(&close(after, shown, &closed).0),
-                    expected,
-                    "{after:?}: closing {closed:?} with {shown} shown"
-                );
+    let folders = (0..TABS).flat_map(|start| (start..=TABS).map(move |end| start..end));
+    for folder in folders {
+        for shown in 0..TABS {
+            for mask in 1..(1usize << TABS) - 1 {
+                if mask & (1 << shown) == 0 {
+                    continue;
+                }
+                let (closed, left): (Vec<usize>, Vec<usize>) =
+                    (0..TABS).partition(|n| mask & (1 << n) != 0);
+                let stays = folder.contains(&shown) && left.iter().any(|n| folder.contains(n));
+                let counts = |n: &&usize| !stays || folder.contains(*n);
+                let left: Vec<&usize> = left.iter().filter(counts).collect();
+                let edges: Vec<&usize> = closed.iter().filter(counts).collect();
+                let (top, bottom) = (edges[0], edges[edges.len() - 1]);
+                let below = left.iter().find(|n| **n > bottom).or(left.last());
+                let above = left.iter().rfind(|n| **n < top).or(left.first());
+                for (after, expected) in [
+                    (AfterClosingTab::TabBelow, below),
+                    (AfterClosingTab::TabAbove, above),
+                ] {
+                    assert_eq!(
+                        Some(&&close_with_folder(after, folder.clone(), shown, &closed).0),
+                        expected,
+                        "{after:?}: closing {closed:?} with {shown} shown and {folder:?} in a folder"
+                    );
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-use browsing::tab_lifecycle::{CloseSide, LifecyclePolicy, after_close};
+use browsing::tab_lifecycle::{CloseSide, LifecyclePolicy, after_close, outermost_closed};
 
 use super::*;
 mod shared_pages;
@@ -53,9 +53,18 @@ impl Tx<'_> {
         }
         let at = |id: &TabId| w.tab_ids.iter().position(|t| t == id);
         let profile = &self.s.tabs.get(closed)?.profile_id;
-        let outermost = self.outermost_closed(w, profile, closed, gone, side);
-        let beside = match (next.and_then(at), at(outermost)) {
-            (Some(next), Some(closed)) => (next < closed) == above,
+        let closing = w.tab_ids.iter().filter(|t| {
+            gone.contains(*t)
+                && self
+                    .s
+                    .tabs
+                    .get(*t)
+                    .is_some_and(|t| &t.profile_id == profile)
+        });
+        let distance = self.folder_distance(closed);
+        let from = outermost_closed(closing, next.into_iter(), side, |t| distance(t));
+        let beside = match (next.and_then(at), from.and_then(at)) {
+            (Some(next), Some(from)) => (next < from) == above,
             _ => false,
         };
         Some(match (above, beside) {
@@ -74,23 +83,33 @@ impl Tx<'_> {
         }
     }
 
-    fn outermost_closed<'a>(
-        &self,
-        w: &'a BrowserWindow,
-        profile: &ProfileId,
-        closed: &'a TabId,
-        gone: &HashSet<TabId>,
-        side: CloseSide,
-    ) -> &'a TabId {
-        let closing = w.tab_ids.iter().filter(|t| {
-            gone.contains(*t)
-                && self
-                    .s
-                    .tabs
-                    .get(*t)
-                    .is_some_and(|t| &t.profile_id == profile)
-        });
-        side.outermost(closing).unwrap_or(closed)
+    fn folder_distance(&self, closed: &TabId) -> impl Fn(&TabId) -> usize {
+        let groups = &self.s.groups;
+        let mut ancestors = HashMap::new();
+        let mut group = self.s.sidebar_group_of(closed.as_str()).map(|g| &g.id);
+        while let Some(id) = group {
+            let rank = ancestors.len();
+            if ancestors.contains_key(id) {
+                break;
+            }
+            ancestors.insert(id, rank);
+            group = groups.get(id).and_then(|g| g.parent_id.as_ref());
+        }
+        let index = (!ancestors.is_empty()).then(|| crate::groups::group_index_arc(groups));
+        move |tab| {
+            let Some(index) = index.as_ref() else {
+                return 0;
+            };
+            let mut at = index.innermost.get(tab);
+            for _ in 0..=groups.len() {
+                let Some(id) = at else { break };
+                if let Some(&rank) = ancestors.get(id) {
+                    return rank;
+                }
+                at = groups.get(id).and_then(|g| g.parent_id.as_ref());
+            }
+            ancestors.len()
+        }
     }
 
     pub(super) fn is_asleep(&self, id: &TabId) -> bool {
@@ -160,11 +179,6 @@ impl Tx<'_> {
                 if open.is_empty() { left } else { open }
             }
         };
-        let side = self.close_side();
-        let from = side.map_or(closed, |side| {
-            self.outermost_closed(w, profile, closed, gone, side)
-        });
-        let at = order.iter().position(|t| *t == from).unwrap_or(0);
         let first_at: Option<HashMap<&TabId, usize>> = (pool.len() > FEW_CANDIDATES).then(|| {
             let mut first_at = HashMap::with_capacity(order.len());
             for (place, t) in order.iter().enumerate() {
@@ -176,44 +190,25 @@ impl Tx<'_> {
             Some(first_at) => first_at.get(t).copied().unwrap_or(0),
             None => order.iter().position(|o| *o == t).unwrap_or(0),
         };
-        let Some(side) = side else {
+        let Some(side) = self.close_side() else {
+            let at = place(closed);
             let below = pool.iter().copied().filter(|t| place(t) > at);
             let above = pool.iter().copied().rev().filter(|t| place(t) < at);
             return self.previously_active(below.chain(above));
         };
+        let distance = self.folder_distance(closed);
+        let shown = |tab: &&TabId| !self.hidden_in_collapsed_group(tab);
+        let from = outermost_closed(
+            order.iter().copied().filter(|t| gone.contains(*t)),
+            pool.iter().copied().filter(shown),
+            side,
+            |t| distance(t),
+        );
+        let at = place(from.unwrap_or(closed));
         let mut remaining: Vec<&TabId> = pool.iter().copied().filter(|t| place(t) < at).collect();
         let gap = remaining.len();
         remaining.extend(pool.iter().copied().filter(|t| place(t) > at));
-        let groups = &self.s.groups;
-        let mut ancestors = HashMap::new();
-        let mut group = self.s.sidebar_group_of(closed.as_str()).map(|g| &g.id);
-        while let Some(id) = group {
-            let rank = ancestors.len();
-            if ancestors.contains_key(id) {
-                break;
-            }
-            ancestors.insert(id, rank);
-            group = groups.get(id).and_then(|g| g.parent_id.as_ref());
-        }
-        let index = (!ancestors.is_empty()).then(|| crate::groups::group_index_arc(groups));
-        let distance = |tab: &&TabId| {
-            let Some(index) = index.as_ref() else {
-                return 0;
-            };
-            let mut at = index.innermost.get(*tab);
-            for _ in 0..=groups.len() {
-                let Some(id) = at else { break };
-                if let Some(&rank) = ancestors.get(id) {
-                    return rank;
-                }
-                at = groups.get(id).and_then(|g| g.parent_id.as_ref());
-            }
-            ancestors.len()
-        };
-        after_close(&remaining, gap, side, distance, |tab| {
-            !self.hidden_in_collapsed_group(tab)
-        })
-        .map(|tab| (*tab).clone())
+        after_close(&remaining, gap, side, |t| distance(t), shown).map(|tab| (*tab).clone())
     }
 
     fn previously_active<'a>(&self, nearest: impl Iterator<Item = &'a TabId>) -> Option<TabId> {
