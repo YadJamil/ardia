@@ -4,6 +4,16 @@ pub enum CloseSide {
     Below,
 }
 
+impl CloseSide {
+    #[must_use]
+    pub fn outermost<T>(self, mut closed: impl DoubleEndedIterator<Item = T>) -> Option<T> {
+        match self {
+            CloseSide::Above => closed.next(),
+            CloseSide::Below => closed.next_back(),
+        }
+    }
+}
+
 #[must_use]
 pub fn after_close<T>(
     remaining: &[T],

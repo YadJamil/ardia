@@ -40,11 +40,8 @@ impl Tx<'_> {
         next: Option<&TabId>,
         gone: &HashSet<TabId>,
     ) -> Option<&'static str> {
-        let above = match self.s.settings.after_closing_tab {
-            AfterClosingTab::TabAbove => true,
-            AfterClosingTab::TabBelow => false,
-            AfterClosingTab::PreviouslyActive => return None,
-        };
+        let side = self.close_side()?;
+        let above = side == CloseSide::Above;
         let split_kept = self.s.split_of(closed.as_str()).is_some_and(|split| {
             split
                 .tab_ids()
@@ -55,7 +52,9 @@ impl Tx<'_> {
             return None;
         }
         let at = |id: &TabId| w.tab_ids.iter().position(|t| t == id);
-        let beside = match (next.and_then(at), at(closed)) {
+        let profile = &self.s.tabs.get(closed)?.profile_id;
+        let outermost = self.outermost_closed(w, profile, closed, gone, side);
+        let beside = match (next.and_then(at), at(outermost)) {
             (Some(next), Some(closed)) => (next < closed) == above,
             _ => false,
         };
@@ -65,6 +64,33 @@ impl Tx<'_> {
             (false, true) => CLOSE_ACTIVATED_TAB_BELOW,
             (false, false) => CLOSE_TAB_BELOW_FALLBACKS,
         })
+    }
+
+    fn close_side(&self) -> Option<CloseSide> {
+        match self.s.settings.after_closing_tab {
+            AfterClosingTab::PreviouslyActive => None,
+            AfterClosingTab::TabAbove => Some(CloseSide::Above),
+            AfterClosingTab::TabBelow => Some(CloseSide::Below),
+        }
+    }
+
+    fn outermost_closed<'a>(
+        &self,
+        w: &'a BrowserWindow,
+        profile: &ProfileId,
+        closed: &'a TabId,
+        gone: &HashSet<TabId>,
+        side: CloseSide,
+    ) -> &'a TabId {
+        let closing = w.tab_ids.iter().filter(|t| {
+            gone.contains(*t)
+                && self
+                    .s
+                    .tabs
+                    .get(*t)
+                    .is_some_and(|t| &t.profile_id == profile)
+        });
+        side.outermost(closing).unwrap_or(closed)
     }
 
     pub(super) fn is_asleep(&self, id: &TabId) -> bool {
@@ -134,7 +160,11 @@ impl Tx<'_> {
                 if open.is_empty() { left } else { open }
             }
         };
-        let at = order.iter().position(|t| *t == closed).unwrap_or(0);
+        let side = self.close_side();
+        let from = side.map_or(closed, |side| {
+            self.outermost_closed(w, profile, closed, gone, side)
+        });
+        let at = order.iter().position(|t| *t == from).unwrap_or(0);
         let first_at: Option<HashMap<&TabId, usize>> = (pool.len() > FEW_CANDIDATES).then(|| {
             let mut first_at = HashMap::with_capacity(order.len());
             for (place, t) in order.iter().enumerate() {
@@ -146,14 +176,10 @@ impl Tx<'_> {
             Some(first_at) => first_at.get(t).copied().unwrap_or(0),
             None => order.iter().position(|o| *o == t).unwrap_or(0),
         };
-        let side = match self.s.settings.after_closing_tab {
-            AfterClosingTab::PreviouslyActive => {
-                let below = pool.iter().copied().filter(|t| place(t) > at);
-                let above = pool.iter().copied().rev().filter(|t| place(t) < at);
-                return self.previously_active(below.chain(above));
-            }
-            AfterClosingTab::TabAbove => CloseSide::Above,
-            AfterClosingTab::TabBelow => CloseSide::Below,
+        let Some(side) = side else {
+            let below = pool.iter().copied().filter(|t| place(t) > at);
+            let above = pool.iter().copied().rev().filter(|t| place(t) < at);
+            return self.previously_active(below.chain(above));
         };
         let mut remaining: Vec<&TabId> = pool.iter().copied().filter(|t| place(t) < at).collect();
         let gap = remaining.len();
@@ -1066,11 +1092,7 @@ impl Tx<'_> {
         id: &TabId,
         closing: &HashSet<TabId>,
     ) -> Option<TabId> {
-        let side = match self.s.settings.after_closing_tab {
-            AfterClosingTab::TabAbove => CloseSide::Above,
-            AfterClosingTab::TabBelow => CloseSide::Below,
-            AfterClosingTab::PreviouslyActive => return None,
-        };
+        let side = self.close_side()?;
         let profile = &self.s.tabs.get(id)?.profile_id;
         let same_section_tile = self.is_tile(id);
         let order: Vec<&TabId> = w

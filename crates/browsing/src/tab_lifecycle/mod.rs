@@ -193,7 +193,7 @@ impl TabLifecycle {
         }
     }
 
-    pub fn space_tabs(&self) -> impl Iterator<Item = &TabEntry> {
+    pub fn space_tabs(&self) -> impl DoubleEndedIterator<Item = &TabEntry> + Clone {
         self.open
             .iter()
             .filter(|tab| self.space_filter.belongs(tab.space_id.as_ref()))
@@ -464,6 +464,57 @@ mod tests {
                 });
                 assert_eq!(closed.selected_id.as_deref(), Some(expected));
                 assert_invariants(&lc);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_close_picks_past_the_outermost_closed_tab() {
+        const IDS: [&str; 5] = ["a", "b", "c", "d", "e"];
+        for policy in [LifecyclePolicy::desktop(), LifecyclePolicy::mobile()] {
+            for scope in [TabScope::Regular, TabScope::Private] {
+                for (shown, shown_id) in IDS.into_iter().enumerate() {
+                    for mask in 1..(1usize << IDS.len()) - 1 {
+                        if mask & (1 << shown) == 0 {
+                            continue;
+                        }
+                        let mut lc = TabLifecycle::new(policy);
+                        for id in IDS {
+                            lc.apply(TabCommand::Open(OpenTab {
+                                id: id.into(),
+                                scope,
+                                after: None,
+                                space_id: None,
+                                selecting: true,
+                                now: 0,
+                            }));
+                        }
+                        lc.apply(TabCommand::Select {
+                            id: Some(shown_id.into()),
+                            now: 100,
+                        });
+                        let (closed, left): (Vec<usize>, Vec<usize>) =
+                            (0..IDS.len()).partition(|n| mask & (1 << n) != 0);
+                        let (top, bottom) = (closed[0], closed[closed.len() - 1]);
+                        let expected = match policy.close_side {
+                            CloseSide::Above => left.iter().rfind(|n| **n < top).or(left.first()),
+                            CloseSide::Below => left.iter().find(|n| **n > bottom).or(left.last()),
+                        };
+                        let transition = lc.apply(TabCommand::Close {
+                            ids: closed.iter().map(|n| IDS[*n].to_owned()).collect(),
+                            scope,
+                            undoable: scope == TabScope::Regular,
+                            now: 110,
+                        });
+                        assert_eq!(
+                            transition.selected_id.as_deref(),
+                            expected.map(|n| IDS[*n]),
+                            "{:?} {scope:?}: closing {closed:?} with {shown} shown",
+                            policy.close_side
+                        );
+                        assert_invariants(&lc);
+                    }
+                }
             }
         }
     }

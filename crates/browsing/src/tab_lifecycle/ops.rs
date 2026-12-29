@@ -5,8 +5,8 @@ use crate::archive::is_auto_archive_due;
 
 use super::position::{place_after, renumber};
 use super::{
-    OpenTab, ReopenedTab, SpaceFilter, TabCommand, TabEntry, TabLifecycle, TabScope, TabTransition,
-    UndoEntry, after_close, after_reopen, end_position, position_between,
+    CloseSide, OpenTab, ReopenedTab, SpaceFilter, TabCommand, TabEntry, TabLifecycle, TabScope,
+    TabTransition, UndoEntry, after_close, after_reopen, end_position, position_between,
 };
 
 impl TabLifecycle {
@@ -213,8 +213,12 @@ impl TabLifecycle {
             let overflow = self.undo.len().saturating_sub(self.policy.undo_limit);
             self.undo.drain(..overflow);
         }
-        let surviving =
-            surviving_before_selected(self.space_tabs(), self.selected_id.as_deref(), &set);
+        let surviving = surviving_before_outermost(
+            self.space_tabs(),
+            self.selected_id.as_deref(),
+            &set,
+            self.policy.close_side,
+        );
         self.open.retain(|tab| !set.contains(tab.id.as_str()));
         for tab in &closing {
             transition.archived.push((tab.id.clone(), now));
@@ -254,8 +258,12 @@ impl TabLifecycle {
         {
             return;
         }
-        let surviving =
-            surviving_before_selected(self.privates.iter(), self.selected_id.as_deref(), &set);
+        let surviving = surviving_before_outermost(
+            self.privates.iter(),
+            self.selected_id.as_deref(),
+            &set,
+            self.policy.close_side,
+        );
         let ended: Vec<String> = self
             .privates
             .iter()
@@ -564,22 +572,23 @@ fn renumber_and_insert(
     transition.changed = true;
 }
 
-fn surviving_before_selected<'a>(
-    tabs: impl Iterator<Item = &'a TabEntry>,
+fn surviving_before_outermost<'a>(
+    tabs: impl DoubleEndedIterator<Item = &'a TabEntry> + Clone,
     selected: Option<&str>,
     removed: &HashSet<&str>,
+    side: CloseSide,
 ) -> Option<usize> {
     let selected = selected?;
-    let mut count = 0usize;
-    for tab in tabs {
-        if tab.id == selected {
-            return Some(count);
-        }
-        if !removed.contains(tab.id.as_str()) {
-            count += 1;
-        }
+    let is_removed = |tab: &&TabEntry| removed.contains(tab.id.as_str());
+    if !tabs.clone().any(|tab| tab.id == selected) {
+        return None;
     }
-    None
+    let outermost = side.outermost(tabs.clone().filter(is_removed))?;
+    Some(
+        tabs.take_while(|tab| tab.id != outermost.id)
+            .filter(|tab| !is_removed(tab))
+            .count(),
+    )
 }
 
 fn record_touch(touched: &mut Vec<(String, i64)>, id: &str, now: i64) {
